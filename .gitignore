@@ -1,0 +1,10 @@
+.DS_Store
+.vscode/
+nova-server
+main
+*.tar.gz
+
+nova.db
+nova.db.backup
+main.go.save
+*.tar.gz

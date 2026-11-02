@@ -1,0 +1,5 @@
+.git
+.vscode
+nova-server
+main
+*.tar.gz
