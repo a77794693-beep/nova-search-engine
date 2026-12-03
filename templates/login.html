@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#050914">
+    <title>Sign In | NOVA</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header class="navbar">
+        <a href="/" class="brand">
+            <span class="brand-symbol">H</span>
+            <span>NOVA</span>
+        </a>
+        <span class="nav-label">INTELLIGENCE · SEARCH</span>
+    </header>
+
+    <main class="auth-container">
+        <div class="auth-card">
+            <div class="auth-icon">N</div>
+
+            <p class="eyebrow">WELCOME BACK</p>
+            <h1>Sign in to NOVA</h1>
+            <p class="description">
+                Continue your journey beyond what you know.
+            </p>
+
+            {{if .Error}}
+<div class="form-error" role="alert">{{.Error}}</div>
+{{end}}
+            <form action="/login" method="POST">
+                {{.CSRFField}}
+                <label for="email">Email address</label>
+                <input
+                    type="email"
+                    id="email"
+                    name="email"
+                    placeholder="you@example.com"
+                    autocomplete="email"
+                    required
+                >
+
+                <label for="password">Password</label>
+                <input
+                    type="password"
+                    id="password"
+                    name="password"
+                    placeholder="Enter your password"
+                    autocomplete="current-password"
+                    required
+                >
+
+                <button type="submit">Sign In <span>↗</span></button>
+            </form>
+
+            <p class="auth-switch">
+                Don't have an account?
+                <a href="/register">Create account</a>
+            </p>
+        </div>
+    </main>
+
+    <footer>
+        NOVA SEARCH ENGINE · BUILT FOR EXPLORATION
+    </footer>
+</body>
+</html>

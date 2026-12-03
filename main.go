@@ -1,13 +1,18 @@
 package main
 
 import (
+	"database/sql"
+	"encoding/base64"
 	"html/template"
 	"log"
 	"net/http"
+	"net/mail"
 	"os"
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/gorilla/csrf"
 )
 
 type Document struct {
@@ -281,7 +286,18 @@ footer {
     <div class="h-emblem">H</div>
     <div class="brand-name">NOVA</div>
 </div>
-    <div class="status">INTELLIGENCE · SEARCH</div>
+   <div class="status">
+    {{if .IsLoggedIn}}
+        <span>LOGGED IN</span>
+        <form action="/logout" method="POST" style="display:inline;">
+    {{.CSRFField}}
+    <button type="submit">Sign Out</button>
+</form>
+    {{else}}
+        <a href="/login">Sign In</a>
+        <a href="/register">Create Account</a>
+    {{end}}
+</div>
 </header>
 
 <main>
@@ -393,21 +409,152 @@ func search(query string) []SearchResult {
 	return results
 }
 
-func home(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	results := search(q)
+func home(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
 
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		results := search(q)
+
+		userID, err := getSessionUserID(db, r)
+		isLoggedIn := err == nil && userID > 0
+
+		data := struct {
+			Query      string
+			Results    []SearchResult
+			IsLoggedIn bool
+			CSRFField  template.HTML
+		}{
+			Query:      q,
+			Results:    results,
+			IsLoggedIn: isLoggedIn,
+			CSRFField:  csrf.TemplateField(r),
+		}
+
+		if err := page.Execute(w, data); err != nil {
+			http.Error(w, "Page error", http.StatusInternalServerError)
+		}
+	}
+}
+
+var loginPage = template.Must(template.ParseFiles("templates/login.html"))
+var registerPage = template.Must(template.ParseFiles("templates/register.html"))
+
+func renderRegister(w http.ResponseWriter, r *http.Request, errorMessage, successMessage string) {
 	data := struct {
-		Query   string
-		Results []SearchResult
-	}{q, results}
+		Error     string
+		Success   string
+		CSRFField template.HTML
+	}{
+		Error:     errorMessage,
+		Success:   successMessage,
+		CSRFField: csrf.TemplateField(r),
+	}
 
-	if err := page.Execute(w, data); err != nil {
+	if err := registerPage.Execute(w, data); err != nil {
 		http.Error(w, "Page error", http.StatusInternalServerError)
 	}
 }
 
+func register(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		renderRegister(w, r, "Invalid form.", "")
+		return
+	}
+
+	email := strings.TrimSpace(strings.ToLower(r.FormValue("email")))
+	password := r.FormValue("password")
+	confirmPassword := r.FormValue("confirm_password")
+
+	parsedEmail, err := mail.ParseAddress(email)
+	if err != nil || parsedEmail.Address != email || len(email) > 254 {
+		renderRegister(w, r, "Please enter a valid email address.", "")
+		return
+	}
+
+	if password != confirmPassword {
+		renderRegister(w, r, "Passwords do not match.", "")
+		return
+	}
+
+	passwordHash, err := hashPassword(password)
+	if err != nil {
+		renderRegister(w, r, "Password must be at least 8 characters and no more than 72 bytes.", "")
+		return
+	}
+
+	_, err = createUser(db, email, passwordHash)
+	if err != nil {
+		renderRegister(w, r, "Could not create account. Email may already exist.", "")
+		return
+	}
+
+	renderRegister(w, r, "", "Account created successfully! You can now sign in.")
+}
+
+func renderLogin(w http.ResponseWriter, r *http.Request, errorMessage string) {
+	data := struct {
+		Error     string
+		CSRFField template.HTML
+	}{
+		Error:     errorMessage,
+		CSRFField: csrf.TemplateField(r),
+	}
+
+	if err := loginPage.Execute(w, data); err != nil {
+		http.Error(w, "Page error", http.StatusInternalServerError)
+	}
+}
+
+func login(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		renderLogin(w, r, "Invalid form.")
+		return
+	}
+
+	email := strings.TrimSpace(strings.ToLower(r.FormValue("email")))
+	password := r.FormValue("password")
+
+	if email == "" || password == "" || len(password) > 72 {
+		renderLogin(w, r, "Invalid email or password.")
+		return
+	}
+
+	userID, passwordHash, err := getUserByEmail(db, email)
+	if err != nil || !checkPassword(passwordHash, password) {
+		renderLogin(w, r, "Invalid email or password.")
+		return
+	}
+
+	if err := createSession(db, userID, w, r); err != nil {
+		http.Error(w, "Could not create session", http.StatusInternalServerError)
+		return
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
 func main() {
+	encodedKey := os.Getenv("NOVA_CSRF_KEY")
+	authKey, err := base64.StdEncoding.DecodeString(encodedKey)
+
+	if err != nil || len(authKey) != 32 {
+		log.Fatal("Invalid NOVA_CSRF_KEY: expected a valid 32-byte key")
+	}
+
+	mux := http.NewServeMux()
 	db, err := openDatabase()
 	if err != nil {
 		log.Fatal(err)
@@ -419,10 +566,41 @@ func main() {
 		log.Fatal(err)
 	}
 	documents = loadedDocuments
-	http.HandleFunc("/", home)
+	mux.HandleFunc("/", home(db))
+	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
 
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("NOVA is running"))
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			renderLogin(w, r, "")
+		case http.MethodPost:
+			login(w, r, db)
+
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			renderRegister(w, r, "", "")
+
+		case http.MethodPost:
+			register(w, r, db)
+
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		deleteSession(db, w, r)
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
 	})
 
 	log.Println("NOVA is running at http://localhost:8080")
@@ -432,5 +610,15 @@ func main() {
 	}
 
 	log.Println("NOVA is running on port " + port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	csrfHandler := csrf.Protect(
+		authKey,
+		csrf.Secure(false),
+	)(mux)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = csrf.PlaintextHTTPRequest(r)
+		csrfHandler.ServeHTTP(w, r)
+	})
+
+	log.Fatal(http.ListenAndServe(":"+port, handler))
 }
